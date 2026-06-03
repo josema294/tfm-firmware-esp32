@@ -1,0 +1,13 @@
+.env
+.env_*
+**/config.h
+build/
+.pio/
+*.bin
+*.elf
+*.map
+__pycache__/
+*.py[cod]
+data/
+*.log
+.DS_Store
