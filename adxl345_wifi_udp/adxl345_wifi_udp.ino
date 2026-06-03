@@ -123,7 +123,7 @@ void setup() {
   }
 
   writeRegister(REG_POWER_CTL, 0x08);   // Measurement mode.
-  writeRegister(REG_DATA_FORMAT, 0x08); // Full resolution, +/-2g.
+  writeRegister(REG_DATA_FORMAT, 0x0A); // Full resolution, +/-8g.
   writeRegister(REG_BW_RATE, 0x0A);     // 100 Hz output data rate.
 
   if (!destination_ip.fromString(DESTINATION_IP)) {
