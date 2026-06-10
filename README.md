@@ -6,6 +6,7 @@ Subproyecto para ESP32 y ADXL345.
 
 - `adxl345_serial/`: lectura basica por USB serie.
 - `adxl345_wifi_udp/`: envio UDP local para pruebas rapidas.
+- `adxl345_wifi_http_live/`: envio HTTP por lotes al VPS para inferencia live.
 
 ## Pinout Actual
 
@@ -40,3 +41,33 @@ python tools/generate_arduino_config.py
 ```
 
 `config.h` queda ignorado por git.
+
+## Configuracion WiFi HTTP Live
+
+Copiar el ejemplo:
+
+```bash
+cp adxl345_wifi_http_live/config.example.h adxl345_wifi_http_live/config.h
+```
+
+Editar:
+
+```cpp
+const char *WIFI_SSID = "...";
+const char *WIFI_PASSWORD = "...";
+const char *VPS_BASE_URL = "https://deteccionanomaliasferroviarias.jmaranguren.work";
+const char *VPS_API_KEY = "...";
+const char *DEVICE_ID = "esp32-train-01";
+const char *SESSION_ID = "live_test_001";
+```
+
+El firmware envia lotes a:
+
+```text
+POST /api/v1/samples/batch
+```
+
+Por defecto usa `HTTP_BATCH_SIZE = 100`, equivalente a un POST por segundo a 100 Hz.
+El sketch mantiene el muestreo separado del envio HTTP mediante doble buffer y una
+tarea de envio. Si el VPS o la WiFi se bloquean, descarta lotes completos antes que
+deformar continuamente el periodo de muestreo.
