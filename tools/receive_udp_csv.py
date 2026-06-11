@@ -19,6 +19,11 @@ def parse_args():
         help="Output CSV path, for example data/raw/wifi_test_001.csv.",
     )
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow replacing an existing output CSV. By default existing files are protected.",
+    )
+    parser.add_argument(
         "--seconds",
         type=float,
         default=30.0,
@@ -47,6 +52,13 @@ def parse_args():
 def main():
     args = parse_args()
     output_path = pathlib.Path(args.output)
+    if output_path.exists() and not args.overwrite:
+        print(
+            f"Refusing to overwrite existing file: {output_path}. "
+            "Use --overwrite only when this is intentional.",
+            file=sys.stderr,
+        )
+        return 2
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
