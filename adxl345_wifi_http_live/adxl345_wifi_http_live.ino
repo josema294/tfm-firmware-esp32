@@ -7,7 +7,7 @@
 
 static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 60000;
 static const uint16_t MAX_BATCH_SIZE = 500;
-static const uint8_t TX_QUEUE_DEPTH = 4;
+static const uint8_t TX_QUEUE_DEPTH = 8;
 
 static const uint8_t ADXL345_ADDR = 0x53;
 
@@ -35,6 +35,7 @@ Sample tx_batches[TX_QUEUE_DEPTH][MAX_BATCH_SIZE];
 
 portMUX_TYPE batch_mux = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t sender_task_handle = nullptr;
+WiFiClientSecure secure_client;
 
 volatile uint16_t active_count = 0;
 volatile uint16_t tx_counts[TX_QUEUE_DEPTH] = {0};
@@ -46,6 +47,11 @@ volatile uint32_t dropped_batches = 0;
 
 uint32_t sequence_number = 0;
 unsigned long next_sample_us = 0;
+unsigned long last_metrics_ms = 0;
+uint32_t batches_sent = 0;
+uint32_t batches_failed = 0;
+uint32_t last_post_ms = 0;
+uint32_t last_build_ms = 0;
 
 uint16_t configuredBatchSize() {
   if (HTTP_BATCH_SIZE < 1) {
@@ -202,7 +208,6 @@ bool postBatch(const Sample *samples, uint16_t count, uint32_t seq_start) {
     }
   }
 
-  WiFiClientSecure secure_client;
   if (HTTPS_INSECURE) {
     secure_client.setInsecure();
   }
@@ -214,13 +219,21 @@ bool postBatch(const Sample *samples, uint16_t count, uint32_t seq_start) {
     return false;
   }
 
+  unsigned long build_start_ms = millis();
   String payload = buildPayload(samples, count, seq_start);
+  last_build_ms = millis() - build_start_ms;
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-API-Key", VPS_API_KEY);
   http.setTimeout(10000);
+  http.setReuse(true);
 
+  unsigned long post_start_ms = millis();
   int status_code = http.POST((uint8_t *)payload.c_str(), payload.length());
-  String response = http.getString();
+  last_post_ms = millis() - post_start_ms;
+  String response = "";
+  if (status_code < 200 || status_code >= 300) {
+    response = http.getString();
+  }
   http.end();
 
   Serial.print("HTTP status=");
@@ -229,14 +242,22 @@ bool postBatch(const Sample *samples, uint16_t count, uint32_t seq_start) {
   Serial.print(seq_start);
   Serial.print(" count=");
   Serial.print(count);
+  Serial.print(" build_ms=");
+  Serial.print(last_build_ms);
+  Serial.print(" post_ms=");
+  Serial.print(last_post_ms);
+  Serial.print(" rssi=");
+  Serial.print(WiFi.RSSI());
   Serial.print(" dropped_batches=");
   Serial.println(dropped_batches);
 
   if (status_code < 200 || status_code >= 300) {
+    batches_failed++;
     Serial.print("HTTP response=");
     Serial.println(response);
     return false;
   }
+  batches_sent++;
   return true;
 }
 
@@ -331,6 +352,9 @@ void setup() {
   while (!connectWifi()) {
     delay(3000);
   }
+  if (HTTPS_INSECURE) {
+    secure_client.setInsecure();
+  }
 
   xTaskCreatePinnedToCore(
       senderTask,
@@ -348,9 +372,43 @@ void setup() {
   Serial.println(SESSION_ID);
   Serial.print("Batch size: ");
   Serial.println(configuredBatchSize());
-  Serial.println("seq,timestamp_ms,acc_x_g,acc_y_g,acc_z_g");
+  Serial.print("TX queue depth: ");
+  Serial.println(TX_QUEUE_DEPTH);
+  Serial.print("Print each sample: ");
+  Serial.println(PRINT_EACH_SAMPLE ? "true" : "false");
+  if (PRINT_EACH_SAMPLE) {
+    Serial.println("seq,timestamp_ms,acc_x_g,acc_y_g,acc_z_g");
+  }
 
   next_sample_us = micros();
+}
+
+void printMetrics() {
+  uint8_t queued = 0;
+  uint16_t active = 0;
+  portENTER_CRITICAL(&batch_mux);
+  queued = tx_queued;
+  active = active_count;
+  portEXIT_CRITICAL(&batch_mux);
+
+  Serial.print("METRICS seq=");
+  Serial.print(sequence_number);
+  Serial.print(" queued=");
+  Serial.print(queued);
+  Serial.print(" active=");
+  Serial.print(active);
+  Serial.print(" sent=");
+  Serial.print(batches_sent);
+  Serial.print(" failed=");
+  Serial.print(batches_failed);
+  Serial.print(" dropped=");
+  Serial.print(dropped_batches);
+  Serial.print(" last_build_ms=");
+  Serial.print(last_build_ms);
+  Serial.print(" last_post_ms=");
+  Serial.print(last_post_ms);
+  Serial.print(" rssi=");
+  Serial.println(WiFi.RSSI());
 }
 
 void loop() {
@@ -388,13 +446,21 @@ void loop() {
     queueBatchForSend(seq_start, batch_size);
   }
 
-  Serial.print(seq);
-  Serial.print(",");
-  Serial.print(sample.timestamp_ms);
-  Serial.print(",");
-  Serial.print(sample.acc_x_g, 5);
-  Serial.print(",");
-  Serial.print(sample.acc_y_g, 5);
-  Serial.print(",");
-  Serial.println(sample.acc_z_g, 5);
+  if (PRINT_EACH_SAMPLE) {
+    Serial.print(seq);
+    Serial.print(",");
+    Serial.print(sample.timestamp_ms);
+    Serial.print(",");
+    Serial.print(sample.acc_x_g, 5);
+    Serial.print(",");
+    Serial.print(sample.acc_y_g, 5);
+    Serial.print(",");
+    Serial.println(sample.acc_z_g, 5);
+  }
+
+  unsigned long now_ms = millis();
+  if (now_ms - last_metrics_ms >= METRICS_EVERY_MS) {
+    last_metrics_ms = now_ms;
+    printMetrics();
+  }
 }
