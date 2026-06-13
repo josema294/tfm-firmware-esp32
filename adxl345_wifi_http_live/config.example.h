@@ -12,8 +12,9 @@ const char *SESSION_ID = "live_test_001";
 // Set to 0 to let the ESP32 choose automatically.
 const int WIFI_CHANNEL = 0;
 
-// 100 samples at 100 Hz = one HTTP POST per second.
-const uint16_t HTTP_BATCH_SIZE = 100;
+// 25 samples at 100 Hz = one HTTP POST every 250 ms.
+// This keeps latency low without paying the cost of one HTTPS request per sample.
+const uint16_t HTTP_BATCH_SIZE = 25;
 const uint16_t SAMPLE_RATE_HZ = 100;
 
 // For the current MVP this avoids certificate pinning issues on ESP32.
