@@ -1,4 +1,3 @@
-#include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
@@ -52,6 +51,9 @@ uint32_t batches_sent = 0;
 uint32_t batches_failed = 0;
 uint32_t last_post_ms = 0;
 uint32_t last_build_ms = 0;
+uint32_t tls_connects = 0;
+uint32_t last_connect_ms = 0;
+int last_status_code = 0;
 
 uint16_t configuredBatchSize() {
   if (HTTP_BATCH_SIZE < 1) {
@@ -201,40 +203,174 @@ String buildPayload(const Sample *samples, uint16_t count, uint32_t seq_start) {
   return json;
 }
 
-bool postBatch(const Sample *samples, uint16_t count, uint32_t seq_start) {
+bool ensureHttpsConnected() {
   if (WiFi.status() != WL_CONNECTED) {
     while (!connectWifi()) {
       delay(3000);
     }
   }
 
+  if (secure_client.connected()) {
+    return true;
+  }
+
+  secure_client.stop();
+  secure_client.setTimeout(HTTPS_READ_TIMEOUT_MS);
+  secure_client.setHandshakeTimeout(HTTPS_CONNECT_TIMEOUT_MS / 1000);
   if (HTTPS_INSECURE) {
     secure_client.setInsecure();
   }
 
-  HTTPClient http;
-  String url = String(VPS_BASE_URL) + "/api/v1/samples/batch";
-  if (!http.begin(secure_client, url)) {
-    Serial.println("ERROR_HTTP_BEGIN");
+  unsigned long connect_start_ms = millis();
+  bool connected = secure_client.connect(VPS_HOST, VPS_PORT);
+  last_connect_ms = millis() - connect_start_ms;
+
+  if (!connected) {
+    Serial.print("ERROR_TLS_CONNECT host=");
+    Serial.print(VPS_HOST);
+    Serial.print(" connect_ms=");
+    Serial.println(last_connect_ms);
     return false;
   }
 
+  tls_connects++;
+  return true;
+}
+
+bool readLineWithTimeout(String &line, uint32_t timeout_ms) {
+  line = "";
+  unsigned long start_ms = millis();
+
+  while (millis() - start_ms < timeout_ms) {
+    while (secure_client.available()) {
+      char c = secure_client.read();
+      if (c == '\n') {
+        line.trim();
+        return true;
+      }
+      line += c;
+    }
+
+    if (!secure_client.connected() && !secure_client.available()) {
+      line.trim();
+      return line.length() > 0;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+
+  line.trim();
+  return false;
+}
+
+bool readHttpResponse(int &status_code, bool &server_closes) {
+  status_code = -1;
+  server_closes = false;
+
+  String status_line;
+  if (!readLineWithTimeout(status_line, HTTPS_READ_TIMEOUT_MS)) {
+    Serial.println("ERROR_HTTP_STATUS_TIMEOUT");
+    return false;
+  }
+  if (!status_line.startsWith("HTTP/1.")) {
+    Serial.print("ERROR_HTTP_STATUS_LINE=");
+    Serial.println(status_line);
+    return false;
+  }
+
+  int first_space = status_line.indexOf(' ');
+  if (first_space < 0 || status_line.length() < first_space + 4) {
+    Serial.print("ERROR_HTTP_STATUS_PARSE=");
+    Serial.println(status_line);
+    return false;
+  }
+  status_code = status_line.substring(first_space + 1, first_space + 4).toInt();
+
+  int content_length = 0;
+  while (secure_client.connected()) {
+    String header;
+    if (!readLineWithTimeout(header, HTTPS_READ_TIMEOUT_MS)) {
+      Serial.println("ERROR_HTTP_HEADER_TIMEOUT");
+      return false;
+    }
+    if (header.length() == 0) {
+      break;
+    }
+
+    String lower = header;
+    lower.toLowerCase();
+    if (lower.startsWith("content-length:")) {
+      content_length = lower.substring(15).toInt();
+    } else if (lower.startsWith("connection:") && lower.indexOf("close") >= 0) {
+      server_closes = true;
+    }
+  }
+
+  unsigned long drain_start_ms = millis();
+  int drained = 0;
+  while (drained < content_length && millis() - drain_start_ms < HTTPS_READ_TIMEOUT_MS) {
+    while (secure_client.available() && drained < content_length) {
+      secure_client.read();
+      drained++;
+    }
+    if (drained < content_length) {
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
+  }
+
+  if (drained < content_length) {
+    Serial.println("ERROR_HTTP_BODY_TIMEOUT");
+    return false;
+  }
+
+  return true;
+}
+
+bool postBatch(const Sample *samples, uint16_t count, uint32_t seq_start) {
   unsigned long build_start_ms = millis();
   String payload = buildPayload(samples, count, seq_start);
   last_build_ms = millis() - build_start_ms;
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-API-Key", VPS_API_KEY);
-  http.setTimeout(10000);
-  http.setReuse(true);
+
+  if (!ensureHttpsConnected()) {
+    batches_failed++;
+    return false;
+  }
 
   unsigned long post_start_ms = millis();
-  int status_code = http.POST((uint8_t *)payload.c_str(), payload.length());
-  last_post_ms = millis() - post_start_ms;
-  String response = "";
-  if (status_code < 200 || status_code >= 300) {
-    response = http.getString();
+  secure_client.print("POST ");
+  secure_client.print(VPS_BATCH_PATH);
+  secure_client.print(" HTTP/1.1\r\n");
+  secure_client.print("Host: ");
+  secure_client.print(VPS_HOST);
+  secure_client.print("\r\n");
+  secure_client.print("Content-Type: application/json\r\n");
+  secure_client.print("X-API-Key: ");
+  secure_client.print(VPS_API_KEY);
+  secure_client.print("\r\n");
+  secure_client.print("Connection: keep-alive\r\n");
+  secure_client.print("Content-Length: ");
+  secure_client.print(payload.length());
+  secure_client.print("\r\n\r\n");
+  size_t written = secure_client.write((const uint8_t *)payload.c_str(), payload.length());
+  if (written != payload.length()) {
+    Serial.print("ERROR_HTTP_WRITE written=");
+    Serial.print(written);
+    Serial.print(" expected=");
+    Serial.println(payload.length());
+    secure_client.stop();
+    batches_failed++;
+    return false;
   }
-  http.end();
+
+  int status_code = -1;
+  bool server_closes = false;
+  bool response_ok = readHttpResponse(status_code, server_closes);
+  last_post_ms = millis() - post_start_ms;
+  last_status_code = status_code;
+
+  if (server_closes || !response_ok) {
+    secure_client.stop();
+  }
 
   Serial.print("HTTP status=");
   Serial.print(status_code);
@@ -246,15 +382,19 @@ bool postBatch(const Sample *samples, uint16_t count, uint32_t seq_start) {
   Serial.print(last_build_ms);
   Serial.print(" post_ms=");
   Serial.print(last_post_ms);
+  Serial.print(" connect_ms=");
+  Serial.print(last_connect_ms);
+  Serial.print(" tls_connects=");
+  Serial.print(tls_connects);
+  Serial.print(" keepalive=");
+  Serial.print(secure_client.connected() ? "yes" : "no");
   Serial.print(" rssi=");
   Serial.print(WiFi.RSSI());
   Serial.print(" dropped_batches=");
   Serial.println(dropped_batches);
 
-  if (status_code < 200 || status_code >= 300) {
+  if (!response_ok || status_code < 200 || status_code >= 300) {
     batches_failed++;
-    Serial.print("HTTP response=");
-    Serial.println(response);
     return false;
   }
   batches_sent++;
@@ -289,6 +429,7 @@ void senderTask(void *parameter) {
       }
 
       postBatch(local_batch, local_count, local_seq_start);
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
 }
@@ -407,6 +548,12 @@ void printMetrics() {
   Serial.print(last_build_ms);
   Serial.print(" last_post_ms=");
   Serial.print(last_post_ms);
+  Serial.print(" last_connect_ms=");
+  Serial.print(last_connect_ms);
+  Serial.print(" tls_connects=");
+  Serial.print(tls_connects);
+  Serial.print(" last_status=");
+  Serial.print(last_status_code);
   Serial.print(" rssi=");
   Serial.println(WiFi.RSSI());
 }
